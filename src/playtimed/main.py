@@ -1983,12 +1983,14 @@ def cmd_windows(args):
                 continue
             seen.add(todays)
 
-            same = [DAY_NAMES[d] for d in range(7)
+            same = [d for d in range(7)
                     if tuple(sorted((w for w in windows if w.applies_on(d)),
                                     key=lambda w: w.start_hour)) == todays]
-            print(f"  {Colors.bold(', '.join(same))}")
+            print(f"  {Colors.bold(', '.join(DAY_NAMES[d] for d in same))}")
             for w, line in zip(todays, describe(windows, day), strict=True):
-                current = w.covers(now.weekday(), now.hour)
+                # A window spanning several day groups is listed in each;
+                # mark it only in the group that holds today.
+                current = now.weekday() in same and w.covers(now.weekday(), now.hour)
                 marker = Colors.ok('  ← now') if current else ''
                 print(f"    {line}{marker}")
 
@@ -2022,21 +2024,113 @@ def cmd_windows_set(args):
 
 def cmd_windows_preset(args):
     """Apply a named window preset."""
-    from .windows import for_user_default, to_spec
+    from .windows import PRESETS, to_spec
 
     require_root("windows preset")
     db = _open_db_or_exit(getattr(args, 'db', DEFAULT_DB_PATH), "windows preset")
 
-    presets = {'school': for_user_default}
-    if args.preset not in presets:
+    if args.preset not in PRESETS:
         print(Colors.error(f"Unknown preset {args.preset!r}; "
-                           f"known: {', '.join(presets)}"), file=sys.stderr)
+                           f"known: {', '.join(PRESETS)}"), file=sys.stderr)
         sys.exit(1)
 
-    windows = presets[args.preset]()
+    windows = PRESETS[args.preset]()
     db.set_windows(args.username, windows)
     print(Colors.ok(f"Applied preset {args.preset!r} to {args.username}"))
     print(Colors.dim(f"  {to_spec(windows)}"))
+
+
+def _editor_command() -> list[str]:
+    """The editor to open: $VISUAL, then $EDITOR, then whatever is installed."""
+    import shlex
+    import shutil
+
+    for var in ('VISUAL', 'EDITOR'):
+        value = os.environ.get(var, '').strip()
+        if value:
+            return shlex.split(value)
+    for name in ('nano', 'vim', 'vi'):
+        if shutil.which(name):
+            return [name]
+    print(Colors.error("No editor found. Set EDITOR, or use 'playtimed windows set'."),
+          file=sys.stderr)
+    sys.exit(1)
+
+
+def _run_editor(text: str) -> str | None:
+    """Open text in the editor and return what was saved, or None if it failed."""
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile('w', prefix='playtimed-windows-',
+                                     suffix='.txt', delete=False) as f:
+        f.write(text)
+        path = f.name
+    try:
+        result = subprocess.run([*_editor_command(), path], check=False)
+        if result.returncode != 0:
+            return None
+        return Path(path).read_text()
+    finally:
+        os.unlink(path)
+
+
+def edit_windows(db, user: str, run_editor=_run_editor) -> bool:
+    """Edit a user's windows as text until they parse, then store them.
+
+    A refused edit reopens with the reason at the top. Leaving a refused file
+    unchanged gives up rather than looping, so quitting the editor always
+    ends the session. Returns whether anything was stored.
+    """
+    from .windows import (
+        ScheduleError,
+        editor_text,
+        parse_spec,
+        spec_from_editor_text,
+        with_editor_error,
+    )
+
+    current = db.get_windows(user)
+    text = editor_text(user, current)
+    while True:
+        edited = run_editor(text)
+        if edited is None:
+            print("Editor exited with an error; nothing changed.")
+            return False
+        spec = spec_from_editor_text(edited)
+        if spec is None:
+            print("No windows in the file; nothing changed.")
+            return False
+        try:
+            windows = parse_spec(spec)
+        except ScheduleError as e:
+            if edited == text:
+                print(Colors.error(f"Invalid schedule: {e}"), file=sys.stderr)
+                print("Nothing changed.", file=sys.stderr)
+                return False
+            text = with_editor_error(edited, str(e))
+            continue
+        if to_spec(windows) == to_spec(current):
+            print("No changes.")
+            return False
+        db.set_windows(user, windows)
+        print(Colors.ok(f"Set {len(windows)} windows for {user}"))
+        print(Colors.dim(f"  {to_spec(windows)}"))
+        print("The daemon picks this up on its next poll.")
+        return True
+
+
+def cmd_windows_edit(args):
+    """Open a user's windows in a text editor."""
+    require_root("windows edit")
+    db = _open_db_or_exit(getattr(args, 'db', DEFAULT_DB_PATH), "windows edit")
+
+    if not db.get_user_limits(args.username):
+        print(Colors.error(f"No user '{args.username}'. "
+                           f"Add one with 'playtimed user add {args.username}'."),
+              file=sys.stderr)
+        sys.exit(1)
+    edit_windows(db, args.username)
 
 
 def cmd_schedule(args):
@@ -2056,6 +2150,7 @@ def _legacy_schedule_removed(action: str):
           file=sys.stderr)
     print(file=sys.stderr)
     print("Schedules are windows now (ADR-004). Use:", file=sys.stderr)
+    print(Colors.info("  playtimed windows edit <user>"), file=sys.stderr)
     print(Colors.info("  playtimed windows set <user> "
                       "'mon-fri 0-15 restricted; mon-fri 15-18 open:60'"),
           file=sys.stderr)
@@ -2087,6 +2182,51 @@ def cmd_schedule_export(args):
         data[u] = {"windows": to_spec(db.get_windows(u))}
 
     print(json.dumps(data, indent=2))
+
+
+def cmd_schedule_import(args):
+    """Apply windows from a file `schedule export` wrote.
+
+    Every entry is parsed before any is stored, so a file with one bad entry
+    changes nothing. A user the file names but this machine lacks is added.
+    """
+    from .windows import ScheduleError, parse_spec
+
+    require_root("schedule import")
+    db = _open_db_or_exit(getattr(args, 'db', DEFAULT_DB_PATH), "schedule import")
+
+    try:
+        data = json.loads(Path(args.file).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        print(Colors.error(f"Cannot read {args.file}: {e}"), file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict) or not data:
+        print(Colors.error(f"{args.file} holds no users"), file=sys.stderr)
+        sys.exit(1)
+
+    parsed, problems = {}, []
+    for user, entry in data.items():
+        spec = entry.get('windows') if isinstance(entry, dict) else None
+        if not isinstance(spec, str):
+            problems.append(f"{user}: no 'windows' spec (a grid export from "
+                            f"0.5 or earlier cannot be imported)")
+            continue
+        try:
+            parsed[user] = parse_spec(spec)
+        except ScheduleError as e:
+            problems.append(f"{user}: {e}")
+
+    if problems:
+        print(Colors.error("Nothing imported:"), file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        sys.exit(1)
+
+    for user, windows in parsed.items():
+        if not db.get_user_limits(user):
+            db.set_user_limits(user)
+        db.set_windows(user, windows)
+        print(Colors.ok(f"Set {len(windows)} windows for {user}"))
 
 
 def format_runtime(seconds: int) -> str:
@@ -2484,8 +2624,10 @@ def cmd_message(args):
 
 
 def cmd_user(args):
-    """Manage user limits."""
-    if args.action in ("add", "disable", "enable"):
+    """Manage monitored users. Their schedules are windows (ADR-004)."""
+    from .windows import PRESETS, ScheduleError, describe, parse_spec, window_for
+
+    if args.action in ("add", "edit", "disable", "enable"):
         require_root(f"user {args.action}")
 
     try:
@@ -2496,54 +2638,69 @@ def cmd_user(args):
         sys.exit(1)
 
     if args.action == "list":
-        day_names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-        users = db.get_all_monitored_users()
-        for user in users:
-            limits = db.get_user_limits(user)
-            dl = db.get_daily_limits(user)
-            print(f"\n{Colors.bold(user)}:")
-            print(f"  Daily limits: {', '.join(f'{day_names[i]} {dl[i]}m' for i in range(7))}")
-            print(f"  Use 'playtimed schedule {user}' for full grid")
+        users = db.list_users()
+        if not users:
+            print("No users configured. Add one with 'playtimed user add <name>'.")
+            return
+        now = datetime.now()
+        for user, enabled in users:
+            state = Colors.ok('monitored') if enabled else Colors.dim('disabled')
+            windows = db.get_windows(user)
+            current = window_for(windows, now.weekday(), now.hour)
+            if current is None:
+                detail = Colors.warn('no window this hour')
+            else:
+                detail = 'now ' + ' '.join(describe([current], now.weekday())[0].split())
+            print(f"{Colors.bold(user):<20} {state}  {detail}")
+        print()
+        print(Colors.dim("Full schedule: playtimed windows show <user>"))
 
     elif args.action == "add":
-        kwargs = {'daily_total': args.daily_total or 180}
-        if args.gaming_limit:
-            kwargs['gaming_limit'] = args.gaming_limit  # converted to daily_limits in set_user_limits
-        # Time ranges are converted to schedule string in set_user_limits
-        if args.weekday_start:
-            kwargs['weekday_start'] = args.weekday_start
-        if args.weekday_end:
-            kwargs['weekday_end'] = args.weekday_end
-        if args.weekend_start:
-            kwargs['weekend_start'] = args.weekend_start
-        if args.weekend_end:
-            kwargs['weekend_end'] = args.weekend_end
-        db.set_user_limits(args.username, **kwargs)
-        print(f"Added/updated limits for {args.username}")
-        print(f"Use 'playtimed schedule edit {args.username}' to fine-tune the schedule.")
-
-    elif args.action == "edit":
-        require_root("user edit")
-        user = args.username
-        limits = db.get_user_limits(user)
-        if not limits:
-            print(f"No user '{user}' configured. Use 'user add' first.", file=sys.stderr)
+        legacy = [flag for flag, value in (
+            ('--gaming-limit', args.gaming_limit),
+            ('--daily-total', args.daily_total),
+            ('--weekday-start', args.weekday_start),
+            ('--weekday-end', args.weekday_end),
+            ('--weekend-start', args.weekend_start),
+            ('--weekend-end', args.weekend_end),
+        ) if value is not None]
+        if legacy:
+            verb = 'changes' if len(legacy) == 1 else 'change'
+            print(Colors.error(f"{', '.join(legacy)} no longer {verb} what is enforced."),
+                  file=sys.stderr)
+            print("Give the schedule as windows instead:", file=sys.stderr)
+            print(Colors.info(f"  playtimed user add {args.username} "
+                              "--windows 'mon-fri 16-21 open:120; sat-sun 9-22 open:360'"),
+                  file=sys.stderr)
+            print(Colors.info(f"  playtimed user add {args.username} --preset school"),
+                  file=sys.stderr)
             sys.exit(1)
 
-        print(f"Editing limits for {Colors.bold(user)}")
-        print("Use 'playtimed schedule edit' for per-day gaming limits and schedule.")
-        print("Press Enter to keep current value, or type new value.\n")
+        try:
+            windows = parse_spec(args.windows) if args.windows else None
+        except ScheduleError as e:
+            print(Colors.error(f"Invalid schedule: {e}"), file=sys.stderr)
+            sys.exit(1)
 
-        current = limits.get('daily_total', 180)
-        val = input(f"  Daily total screen time (min) [{current}]: ").strip()
-        if val:
-            try:
-                db.set_user_limits(user, daily_total=int(val))
-                print(f"\nUpdated {user}: daily_total={val}")
-            except ValueError:
-                print(f"    Invalid value, keeping {current}")
-        else:
-            print("\nNo changes.")
+        existed = db.get_user_limits(args.username) is not None
+        if not existed:
+            db.set_user_limits(args.username)
+        if windows is None and (args.preset or not db.get_windows(args.username)):
+            windows = PRESETS[args.preset or 'school']()
+        if windows is not None:
+            db.set_windows(args.username, windows)
+
+        print(f"{'Updated' if existed else 'Added'} {args.username}")
+        print()
+        args.user = args.username
+        cmd_windows(args)
+        print(f"Change it with 'playtimed windows edit {args.username}'.")
+
+    elif args.action == "edit":
+        if not db.get_user_limits(args.username):
+            print(f"No user '{args.username}'. Use 'user add' first.", file=sys.stderr)
+            sys.exit(1)
+        edit_windows(db, args.username)
 
     elif args.action == "disable":
         db.set_user_limits(args.username, enabled=0)
@@ -2557,12 +2714,14 @@ def cmd_user(args):
 def main():
     examples = """
 Examples:
-  # First-time setup: add a user with initial schedule
-  playtimed user add anders --gaming-limit 120 --daily-total 180 \\
-                            --weekday-start 16:00 --weekday-end 21:00
+  # First-time setup: add a user on the school preset
+  playtimed user add anders
 
-  # Fine-tune schedule with the interactive editor
-  playtimed schedule edit anders
+  # Or give the schedule as windows: '<days> <start>-<end> <mode>[:budget]'
+  playtimed user add anders --windows 'mon-fri 16-21 open:120; sat-sun 9-22 open:360'
+
+  # Change the schedule in a text editor
+  playtimed windows edit anders
 
   # Check current status
   playtimed status
@@ -2647,27 +2806,31 @@ Examples:
     heatmap_parser.add_argument("--days", type=int, default=7, help="Number of days (default: 7)")
 
     # Schedule command
-    schedule_parser = subparsers.add_parser("schedule", help="View/edit schedule grid")
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="Show, export or import window schedules")
     schedule_sub = schedule_parser.add_subparsers(dest="action")
 
-    schedule_sub.add_parser("show", help="Show schedule grid (default)")
-    schedule_show = schedule_sub.add_parser("view", help="Show schedule grid")
+    schedule_sub.add_parser("show", help="Show windows (default)")
+    schedule_show = schedule_sub.add_parser("view", help="Show windows")
     schedule_show.add_argument("user", nargs="?", help="User to check (default: all)")
 
-    schedule_set = schedule_sub.add_parser("set", help="Set schedule slots")
+    schedule_set = schedule_sub.add_parser(
+        "set", help="Removed: the grid syntax. Use 'windows set'")
     schedule_set.add_argument("username", help="Username")
-    schedule_set.add_argument("spec", nargs="+", help="Spec: <days> <hours> <+|-> (comma-separated)")
+    schedule_set.add_argument("spec", nargs="+", help=argparse.SUPPRESS)
 
-    schedule_edit = schedule_sub.add_parser("edit", help="Interactive schedule editor")
+    schedule_edit = schedule_sub.add_parser(
+        "edit", help="Edit windows in a text editor (same as 'windows edit')")
     schedule_edit.add_argument("username", help="Username")
 
-    schedule_export = schedule_sub.add_parser("export", help="Export schedules as JSON")
+    schedule_export = schedule_sub.add_parser("export", help="Export windows as JSON")
     schedule_export.add_argument("username", nargs="?", help="User (default: all)")
 
-    schedule_import = schedule_sub.add_parser("import", help="Import schedules from JSON")
+    schedule_import = schedule_sub.add_parser(
+        "import", help="Apply windows from a JSON file 'schedule export' wrote")
     schedule_import.add_argument("file", help="JSON file to import")
 
-    # Allow bare 'schedule' and 'schedule <user>' to show the grid
+    # Allow bare 'schedule' and 'schedule <user>' to show the windows
     schedule_parser.add_argument("user", nargs="?", help="User to check (default: all)")
 
     # Window schedule command (ADR-004)
@@ -2686,6 +2849,10 @@ Examples:
              "semicolon-separated. A restricted window may grant allowances of "
              "minutes per hour to patterns carrying that name. "
              "Example: 'mon-fri 0-15 restricted discord=5; mon-fri 15-18 open:60'")
+
+    windows_edit = windows_sub.add_parser(
+        "edit", help="Edit a user's windows in a text editor ($EDITOR)")
+    windows_edit.add_argument("username", help="Username")
 
     windows_preset = windows_sub.add_parser("preset", help="Apply a named preset")
     windows_preset.add_argument("username", help="Username")
@@ -2778,21 +2945,32 @@ Examples:
     add_msg.add_argument("--urgency", choices=["low", "normal", "critical"], help="Urgency level (default: normal)")
 
     # User management
-    user_parser = subparsers.add_parser("user", help="Manage user limits")
+    user_parser = subparsers.add_parser("user", help="Manage monitored users")
     user_sub = user_parser.add_subparsers(dest="action")
 
     user_sub.add_parser("list", help="List monitored users")
 
-    add_user = user_sub.add_parser("add", help="Add/update user limits")
+    add_user = user_sub.add_parser(
+        "add", help="Add a user to monitor, or replace an existing user's windows",
+        description="Add a user to monitor. A new user starts on the school preset "
+                    "unless --windows or --preset says otherwise; an existing user "
+                    "keeps their windows unless one of them is given.")
     add_user.add_argument("username", help="Username to monitor")
-    add_user.add_argument("--daily-total", type=int, help="Daily total minutes")
-    add_user.add_argument("--gaming-limit", type=int, help="Gaming limit minutes (sets all days)")
-    add_user.add_argument("--weekday-start", help="Initial weekday start (HH:MM, generates schedule)")
-    add_user.add_argument("--weekday-end", help="Initial weekday end (HH:MM, generates schedule)")
-    add_user.add_argument("--weekend-start", help="Initial weekend start (HH:MM, generates schedule)")
-    add_user.add_argument("--weekend-end", help="Initial weekend end (HH:MM, generates schedule)")
+    schedule_choice = add_user.add_mutually_exclusive_group()
+    schedule_choice.add_argument(
+        "--windows", metavar="SPEC",
+        help="Window spec, as 'windows set' takes it")
+    schedule_choice.add_argument(
+        "--preset", choices=["school"], help="Start from a named preset")
+    # Flags from the grid schedule, kept so using one explains its replacement
+    # instead of failing as an unknown argument.
+    for flag, kind in (("--daily-total", int), ("--gaming-limit", int),
+                       ("--weekday-start", str), ("--weekday-end", str),
+                       ("--weekend-start", str), ("--weekend-end", str)):
+        add_user.add_argument(flag, type=kind, help=argparse.SUPPRESS)
 
-    edit_user = user_sub.add_parser("edit", help="Interactive user limits editor")
+    edit_user = user_sub.add_parser(
+        "edit", help="Edit a user's windows in a text editor (same as 'windows edit')")
     edit_user.add_argument("username", help="Username")
 
     dis_user = user_sub.add_parser("disable", help="Disable user monitoring")
@@ -2821,8 +2999,12 @@ Examples:
         cmd_heatmap(args)
     elif args.command == "schedule":
         action = getattr(args, 'action', None)
-        if action in ("set", "edit", "import"):
+        if action == "set":
             _legacy_schedule_removed(action)
+        elif action == "edit":
+            cmd_windows_edit(args)
+        elif action == "import":
+            cmd_schedule_import(args)
         elif action == "export":
             cmd_schedule_export(args)
         else:
@@ -2831,6 +3013,8 @@ Examples:
         action = getattr(args, 'action', None)
         if action == "set":
             cmd_windows_set(args)
+        elif action == "edit":
+            cmd_windows_edit(args)
         elif action == "preset":
             cmd_windows_preset(args)
         else:
