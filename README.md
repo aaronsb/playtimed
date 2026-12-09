@@ -65,7 +65,7 @@ mon-fri 22-24 restricted discord=5
 
 ```bash
 playtimed status [user]                          # Check remaining time
-playtimed windows [user]                         # View windows
+playtimed windows show [user]                    # View windows
 playtimed windows edit <user>                    # Edit windows in $EDITOR
 playtimed windows set <user> '<spec>'            # Replace windows from a spec
 playtimed windows preset <user> school           # Apply a preset

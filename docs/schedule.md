@@ -8,7 +8,7 @@ The windows tile the week. Every hour of every day falls in exactly one window, 
 
 | Window | What runs |
 |---|---|
-| `restricted` | No games. An app playtimed hasn't been told to allow gets a warning, then closes after the grace period. Browsers reach only allowed sites. Patterns carrying a granted allowance run for that many minutes per hour |
+| `restricted` | No games: one already running when the window starts gets a warning and closes after the grace period. An app playtimed doesn't know that uses noticeable CPU (25% by default) gets the same treatment, while a light one keeps running. Browsers reach only allowed sites. Patterns carrying a granted allowance run for that many minutes per hour |
 | `open` | Anything. Gaming time counts against the budget if the window has one |
 | `open:120` | Anything, with 120 minutes of gaming inside this window each day. Games close when it runs out |
 | `open:120/all` | Anything, with 120 minutes of all tracked activity inside this window each day |
@@ -33,7 +33,7 @@ $ playtimed windows show anders
   spec: sat-sun 0-13 restricted; sat-sun 13-23 open:360; ...
 ```
 
-`playtimed windows` and `playtimed schedule` with no user show everyone. `playtimed status` shows the current window and what is left of its budget.
+`playtimed windows` and `playtimed schedule` on their own show everyone. `playtimed status` shows the current window and what is left of its budget.
 
 ## The spec
 
@@ -120,11 +120,11 @@ sudo playtimed schedule import windows.json
 }
 ```
 
-Import parses every entry before it stores any. If one entry fails, nothing is imported. A user named in the file who doesn't exist on this machine is added. A grid export from 0.5 or earlier has no `windows` key and is refused.
+Import parses every entry before it stores any. If one entry fails, nothing is imported. A user named in the file is added if this machine has that login and doesn't monitor it yet. A name with no login here is refused, because a monitored user's restricted window makes the whole machine strict. A grid export from 0.5 or earlier has no `windows` key and is refused.
 
 ## Storage
 
-Windows live in the `schedule_windows` table, one row per window. The 0.5 grid columns, `user_limits.schedule`, `daily_limits` and `daily_total`, are still in the database so a downgrade finds its configuration. Nothing reads them, and the commands that wrote them now refuse or point at their replacement.
+Windows live in the `schedule_windows` table, one row per window. The 0.5 grid columns, `user_limits.schedule`, `daily_limits` and `daily_total`, are still in the database so a downgrade finds its configuration. Enforcement doesn't read them. `playtimed history` still colours each day against `daily_limits`. The commands that wrote them now refuse or point at their replacement.
 
 ## References
 

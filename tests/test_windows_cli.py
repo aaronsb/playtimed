@@ -13,7 +13,8 @@ from datetime import datetime
 import pytest
 
 from playtimed import main
-from playtimed.db import ActivityDB
+from playtimed.db import ActivityDB, get_connection
+from playtimed.main import ClaudeDaemon, ProcessMatch
 from playtimed.windows import (
     EDITOR_ERROR,
     editor_text,
@@ -34,10 +35,21 @@ def db(tmp_path):
     return ActivityDB(str(tmp_path / 'test.db'))
 
 
+#: Logins the tests pretend this machine has. Anyone else has no account.
+ACCOUNTS = {'anders', 'kid'}
+
+
 @pytest.fixture
 def root(monkeypatch):
-    """Let commands that call require_root run as the test user."""
+    """Run as root on a machine whose only logins are ACCOUNTS."""
     monkeypatch.setattr(main.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(main, '_is_account', lambda name: name in ACCOUNTS)
+
+
+def cli(monkeypatch, db, *argv):
+    """Run the real argument parser and command, as `sudo playtimed` would."""
+    monkeypatch.setattr(main.sys, 'argv', ['playtimed', '--db', db.db_path, *argv])
+    main.main()
 
 
 def scripted_editor(*replies):
@@ -218,3 +230,148 @@ class TestWindowsShowMarker:
             elif '← now' in line:
                 marked.append(group)
         assert marked == ['tue']
+
+
+class TestEditorFailures:
+    def test_an_editor_that_is_not_installed_cancels(self, monkeypatch, capsys):
+        monkeypatch.setenv('VISUAL', 'no-such-editor-here')
+        assert main._run_editor("mon-fri 16-20 open\n") is None
+        assert 'Cannot run no-such-editor-here' in capsys.readouterr().err
+
+    def test_an_unparseable_editor_variable_cancels(self, monkeypatch, capsys):
+        monkeypatch.setenv('VISUAL', 'nano "unbalanced')
+        assert main._run_editor("mon-fri 16-20 open\n") is None
+        assert 'Cannot read $VISUAL' in capsys.readouterr().err
+
+
+class TestCommandLine:
+    """The same commands, through the argument parser a person types into."""
+
+    @pytest.fixture
+    def two_users(self, db):
+        for user in ('anders', 'kid'):
+            db.set_user_limits(user)
+            db.set_windows(user, parse_spec(SPEC))
+        return db
+
+    def test_show_names_one_user(self, two_users, monkeypatch, capsys):
+        for argv in (['windows', 'show', 'kid'], ['schedule', 'view', 'kid'],
+                     ['schedule', 'show', 'kid']):
+            cli(monkeypatch, two_users, *argv)
+            out = capsys.readouterr().out
+            assert 'Windows for kid' in out
+            assert 'Windows for anders' not in out, argv
+
+    def test_show_with_no_user_lists_everyone(self, two_users, monkeypatch, capsys):
+        cli(monkeypatch, two_users, 'windows')
+        out = capsys.readouterr().out
+        assert 'Windows for kid' in out and 'Windows for anders' in out
+
+    def test_preset_flag_replaces_an_existing_users_windows(self, two_users, root, monkeypatch):
+        cli(monkeypatch, two_users, 'user', 'add', 'kid', '--preset', 'school')
+        assert to_spec(two_users.get_windows('kid')) == to_spec(for_user_default())
+
+    def test_windows_flag_replaces_an_existing_users_windows(self, two_users, root, monkeypatch):
+        cli(monkeypatch, two_users, 'user', 'add', 'kid', '--windows', 'all 16-20 open')
+        assert to_spec(two_users.get_windows('kid')) == 'all 0-16 restricted; all 16-20 open; all 20-24 restricted'
+
+    def test_windows_and_preset_together_are_refused(self, db, root, monkeypatch):
+        with pytest.raises(SystemExit) as exit:
+            cli(monkeypatch, db, 'user', 'add', 'kid', '--preset', 'school',
+                '--windows', 'all 16-20 open')
+        assert exit.value.code == 2
+        assert db.get_user_limits('kid') is None
+
+    def test_a_grid_flag_explains_itself(self, db, root, monkeypatch, capsys):
+        with pytest.raises(SystemExit) as exit:
+            cli(monkeypatch, db, 'user', 'add', 'kid', '--weekday-start', '16:00')
+        assert exit.value.code == 1
+        assert '--windows' in capsys.readouterr().err
+
+    def test_an_empty_windows_flag_is_refused(self, db, root, monkeypatch):
+        with pytest.raises(SystemExit):
+            cli(monkeypatch, db, 'user', 'add', 'kid', '--windows', '')
+        assert db.get_user_limits('kid') is None
+
+    def test_a_name_with_no_account_is_refused(self, db, root, monkeypatch):
+        with pytest.raises(SystemExit):
+            cli(monkeypatch, db, 'user', 'add', 'ghost')
+        assert db.get_user_limits('ghost') is None
+
+    def test_re_adding_says_nothing_changed(self, two_users, root, monkeypatch, capsys):
+        cli(monkeypatch, two_users, 'user', 'add', 'kid')
+        assert 'windows unchanged' in capsys.readouterr().out
+
+
+class TestImportAccounts:
+    def import_file(self, tmp_path, db, data):
+        path = tmp_path / 'windows.json'
+        path.write_text(json.dumps(data))
+        main.cmd_schedule_import(argparse.Namespace(db=db.db_path, file=str(path)))
+
+    def test_a_name_with_no_account_imports_nothing(self, db, root, tmp_path, capsys):
+        with pytest.raises(SystemExit):
+            self.import_file(tmp_path, db, {'anders': {'windows': SPEC},
+                                            'ghost': {'windows': SPEC}})
+        assert db.get_windows('anders') == []
+        assert 'ghost: no such account' in capsys.readouterr().err
+
+    def test_an_empty_spec_imports_nothing(self, db, root, tmp_path):
+        with pytest.raises(SystemExit):
+            self.import_file(tmp_path, db, {'anders': {'windows': '  '}})
+        assert db.get_user_limits('anders') is None
+
+
+class Recorder:
+    """Stands in for the router and the database calls enforcement makes."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: self.calls.append(name)
+
+
+class TestWindowBoundary:
+    """A restricted window ends a game that was already running when it began."""
+
+    @pytest.fixture
+    def daemon(self, db, monkeypatch):
+        db.set_user_limits('kid')
+        db.set_windows('kid', parse_spec('all 0-24 restricted'))
+        d = ClaudeDaemon.__new__(ClaudeDaemon)
+        d.db = db
+        d.config = {'daemon': {'poll_interval': 30}}
+        d.daemon_config = {'strict_grace_seconds': 0}
+        d.router = Recorder()
+        d.mode = 'strict'
+        d.killed = []
+        d._scan_all_processes = lambda user: None
+        d._kill_process = lambda proc, user, notify=True, reason='': d.killed.append(proc.pid)
+        d._find_gaming_processes = lambda user: [
+            ProcessMatch(pid=4242, name='Minecraft', category='gaming', cmdline='java',
+                         cpu_percent=80, session_id=d.session)]
+        d.session = db.start_session('kid', 'Minecraft', 'gaming', 4242)
+        monkeypatch.setattr(main.time, 'sleep', lambda s: None)
+        return d
+
+    def test_a_running_game_is_closed_when_the_window_restricts(self, daemon):
+        running = ProcessMatch(pid=4242, name='Minecraft', category='gaming',
+                               cmdline='java', cpu_percent=80, session_id=daemon.session)
+        daemon.active_games = {'kid': {4242: running}}
+
+        daemon._process_user('kid')
+
+        assert daemon.killed == [4242]
+        assert 'outside_hours' in daemon.router.calls
+        assert 'grace_period' in daemon.router.calls
+        assert daemon.active_games['kid'] == {}
+        with get_connection(daemon.db.db_path) as conn:
+            reason = conn.execute("SELECT end_reason FROM sessions WHERE id = ?",
+                                  (daemon.session,)).fetchone()[0]
+        assert reason == 'enforced'
+
+    def test_a_new_launch_is_closed_too(self, daemon):
+        daemon.active_games = {'kid': {}}
+        daemon._process_user('kid')
+        assert daemon.killed == [4242]

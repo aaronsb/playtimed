@@ -1244,6 +1244,29 @@ class ClaudeDaemon:
                 # Send notification via router
                 self.router.process_started(user, game.name, gaming_remaining_mins)
 
+        # A game running when a restricted window begins passed its launch
+        # check while the window was open, so the loop above never sees it
+        # again. The boundary ends it, after the grace a spent budget gets.
+        carried = [g for g in current_games if g.pid in prev_pids]
+        if not allowed and carried:
+            opens_at = self._next_open_window(user) or "tomorrow"
+            self.router.outside_hours(user, opens_at)
+            grace_seconds = self.daemon_config.get('strict_grace_seconds', 30)
+            self.router.grace_period(user, grace_seconds)
+            time.sleep(grace_seconds)
+
+            for game in carried:
+                if game.session_id:
+                    self.db.end_session(session_id=game.session_id, reason="enforced")
+                    log.info(f"Session ended (window closed): {game.name} "
+                             f"(PID {game.pid}) for {user}")
+                self.db.log_event(user, "blocked_schedule", app=game.name,
+                                  details=outside_reason, pid=game.pid)
+                self._kill_process(game, user, notify=False)
+                self.router.enforcement(user, game.name)
+                kills_this_cycle += 1
+            current_games = [g for g in current_games if g.pid not in prev_pids]
+
         # Detect ended games and close their sessions
         ended_pids = prev_pids - current_pids
         for ended_pid in ended_pids:
@@ -2040,7 +2063,17 @@ def cmd_windows_preset(args):
     print(Colors.dim(f"  {to_spec(windows)}"))
 
 
-def _editor_command() -> list[str]:
+def _is_account(name: str) -> bool:
+    """Whether this machine has a login by this name to monitor."""
+    import pwd
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return True
+
+
+def _editor_command() -> list[str] | None:
     """The editor to open: $VISUAL, then $EDITOR, then whatever is installed."""
     import shlex
     import shutil
@@ -2048,13 +2081,17 @@ def _editor_command() -> list[str]:
     for var in ('VISUAL', 'EDITOR'):
         value = os.environ.get(var, '').strip()
         if value:
-            return shlex.split(value)
+            try:
+                return shlex.split(value)
+            except ValueError as e:
+                print(Colors.error(f"Cannot read ${var} ({value!r}): {e}"), file=sys.stderr)
+                return None
     for name in ('nano', 'vim', 'vi'):
         if shutil.which(name):
             return [name]
     print(Colors.error("No editor found. Set EDITOR, or use 'playtimed windows set'."),
           file=sys.stderr)
-    sys.exit(1)
+    return None
 
 
 def _run_editor(text: str) -> str | None:
@@ -2062,15 +2099,21 @@ def _run_editor(text: str) -> str | None:
     import subprocess
     import tempfile
 
+    command = _editor_command()
+    if command is None:
+        return None
     with tempfile.NamedTemporaryFile('w', prefix='playtimed-windows-',
                                      suffix='.txt', delete=False) as f:
         f.write(text)
         path = f.name
     try:
-        result = subprocess.run([*_editor_command(), path], check=False)
+        result = subprocess.run([*command, path], check=False)
         if result.returncode != 0:
             return None
         return Path(path).read_text()
+    except OSError as e:
+        print(Colors.error(f"Cannot run {command[0]}: {e}"), file=sys.stderr)
+        return None
     finally:
         os.unlink(path)
 
@@ -2095,7 +2138,7 @@ def edit_windows(db, user: str, run_editor=_run_editor) -> bool:
     while True:
         edited = run_editor(text)
         if edited is None:
-            print("Editor exited with an error; nothing changed.")
+            print("The editor did not finish; nothing changed.")
             return False
         spec = spec_from_editor_text(edited)
         if spec is None:
@@ -2188,7 +2231,8 @@ def cmd_schedule_import(args):
     """Apply windows from a file `schedule export` wrote.
 
     Every entry is parsed before any is stored, so a file with one bad entry
-    changes nothing. A user the file names but this machine lacks is added.
+    changes nothing. A user the file names is added if this machine has the
+    account but does not monitor it yet.
     """
     from .windows import ScheduleError, parse_spec
 
@@ -2210,6 +2254,14 @@ def cmd_schedule_import(args):
         if not isinstance(spec, str):
             problems.append(f"{user}: no 'windows' spec (a grid export from "
                             f"0.5 or earlier cannot be imported)")
+            continue
+        if not spec.strip():
+            problems.append(f"{user}: the 'windows' spec is empty")
+            continue
+        if not _is_account(user):
+            # Any monitored user's restricted window makes the whole machine
+            # strict, so a name with no login here would lock everyone else.
+            problems.append(f"{user}: no such account on this machine")
             continue
         try:
             parsed[user] = parse_spec(spec)
@@ -2676,10 +2728,17 @@ def cmd_user(args):
                   file=sys.stderr)
             sys.exit(1)
 
+        if not _is_account(args.username):
+            print(Colors.error(f"No account '{args.username}' on this machine."),
+                  file=sys.stderr)
+            sys.exit(1)
         try:
-            windows = parse_spec(args.windows) if args.windows else None
+            windows = parse_spec(args.windows) if args.windows is not None else None
         except ScheduleError as e:
             print(Colors.error(f"Invalid schedule: {e}"), file=sys.stderr)
+            sys.exit(1)
+        if windows is not None and not args.windows.strip():
+            print(Colors.error("--windows is empty"), file=sys.stderr)
             sys.exit(1)
 
         existed = db.get_user_limits(args.username) is not None
@@ -2690,7 +2749,12 @@ def cmd_user(args):
         if windows is not None:
             db.set_windows(args.username, windows)
 
-        print(f"{'Updated' if existed else 'Added'} {args.username}")
+        if not existed:
+            print(f"Added {args.username}")
+        elif windows is not None:
+            print(f"Replaced {args.username}'s windows")
+        else:
+            print(f"{args.username} is already monitored; windows unchanged")
         print()
         args.user = args.username
         cmd_windows(args)
@@ -2810,9 +2874,9 @@ Examples:
         "schedule", help="Show, export or import window schedules")
     schedule_sub = schedule_parser.add_subparsers(dest="action")
 
-    schedule_sub.add_parser("show", help="Show windows (default)")
-    schedule_show = schedule_sub.add_parser("view", help="Show windows")
-    schedule_show.add_argument("user", nargs="?", help="User to check (default: all)")
+    for name in ("show", "view"):
+        schedule_show = schedule_sub.add_parser(name, help="Show windows")
+        schedule_show.add_argument("user", nargs="?", help="User (default: all)")
 
     schedule_set = schedule_sub.add_parser(
         "set", help="Removed: the grid syntax. Use 'windows set'")
@@ -2829,9 +2893,6 @@ Examples:
     schedule_import = schedule_sub.add_parser(
         "import", help="Apply windows from a JSON file 'schedule export' wrote")
     schedule_import.add_argument("file", help="JSON file to import")
-
-    # Allow bare 'schedule' and 'schedule <user>' to show the windows
-    schedule_parser.add_argument("user", nargs="?", help="User to check (default: all)")
 
     # Window schedule command (ADR-004)
     windows_parser = subparsers.add_parser(
@@ -2857,8 +2918,6 @@ Examples:
     windows_preset = windows_sub.add_parser("preset", help="Apply a named preset")
     windows_preset.add_argument("username", help="Username")
     windows_preset.add_argument("preset", choices=["school"], help="Preset name")
-
-    windows_parser.add_argument("user", nargs="?", help="User (default: all)")
 
     # Mode command
     mode_parser = subparsers.add_parser("mode", help="View or set daemon mode")
