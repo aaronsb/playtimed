@@ -129,7 +129,8 @@ fi
 
 echo ""
 echo "Quick start:"
-echo "  1. Configure users: sudo playtimed user add <username> --gaming-limit 120"
+echo "  1. Configure users: sudo playtimed user add <username>"
+echo "     Edit schedule:   sudo playtimed windows edit <username>"
 echo "  2. Check status:    sudo playtimed status"
 echo "  3. View patterns:   sudo playtimed patterns list"
 echo "  4. Review discovered apps: sudo playtimed discover list"
