@@ -218,7 +218,7 @@ def next_boundary(windows: list[Window], day: int, hour: int) -> int | None:
 
 
 def for_user_default() -> list[Window]:
-    """The shape brick runs: school hours restricted, metered afternoon, open evening."""
+    """The school preset: school hours restricted, metered afternoon, open evening."""
     return [
         Window(WEEKDAYS, 0, 15, RESTRICTED),
         Window(WEEKDAYS, 15, 18, OPEN, budget_minutes=60),
@@ -229,6 +229,10 @@ def for_user_default() -> list[Window]:
         Window(WEEKENDS, 18, 23, OPEN),
         Window(WEEKENDS, 23, 24, RESTRICTED),
     ]
+
+
+#: Named starting schedules for `windows preset` and `user add --preset`.
+PRESETS = {'school': for_user_default}
 
 
 def from_legacy(schedule: str, daily_limits: list[int]) -> list[Window]:
@@ -398,6 +402,11 @@ def _parse_allowance(token: str) -> tuple[str, int]:
 
 def to_spec(windows: list[Window]) -> str:
     """Render windows back into the spec syntax `parse_spec` accepts."""
+    return '; '.join(_clauses(windows))
+
+
+def _clauses(windows: list[Window]) -> list[str]:
+    """One spec clause per window, ordered by days and then start hour."""
     clauses = []
     for w in sorted(windows, key=lambda w: (w.days, w.start_hour)):
         rule = w.mode
@@ -408,7 +417,52 @@ def to_spec(windows: list[Window]) -> str:
         for name, minutes in w.allowances:
             rule += f" {name}={minutes}"
         clauses.append(f"{_days_label(w.days)} {w.start_hour}-{w.end_hour} {rule}")
-    return '; '.join(clauses)
+    return clauses
+
+
+#: Marks the lines `editor_text` writes to report a rejected edit, so the
+#: next round can drop the old report before adding the new one.
+EDITOR_ERROR = '# ERROR: '
+
+EDITOR_HELP = """\
+# Windows for {user}. One window per line:
+#
+#   <days> <start>-<end> <mode>[:<budget>][/all] [<name>=<minutes>...]
+#
+# days     mon-fri, sat,sun, wed, or all
+# hours    0-24, end exclusive: 22-24 runs to midnight
+# mode     open or restricted
+# budget   open:120 caps gaming at 120 minutes inside that window;
+#          open:120/all caps all tracked activity instead
+# name=N   on a restricted line, lets patterns carrying that allowance
+#          run N minutes in each clock hour, e.g. discord=5
+#
+# Hours no line covers become restricted. Lines starting with # are ignored.
+# Save and quit to apply. Quit without saving, or delete every window, to
+# cancel.
+"""
+
+
+def editor_text(user: str, windows: list[Window]) -> str:
+    """The file `playtimed windows edit` opens: help, then one window per line."""
+    return EDITOR_HELP.format(user=user) + '\n' + '\n'.join(_clauses(windows)) + '\n'
+
+
+def with_editor_error(text: str, error: str) -> str:
+    """The edited text again, headed by the reason it was refused."""
+    kept = [line for line in text.splitlines() if not line.startswith(EDITOR_ERROR)]
+    report = [EDITOR_ERROR + part.strip() for part in error.split(';')]
+    return '\n'.join([*report, *kept]) + '\n'
+
+
+def spec_from_editor_text(text: str) -> str | None:
+    """The spec an edited file holds, or None when every window was deleted."""
+    clauses = []
+    for line in text.splitlines():
+        line = line.split('#', 1)[0].strip()
+        if line:
+            clauses.append(line)
+    return '; '.join(clauses) if clauses else None
 
 
 def _days_label(mask: str) -> str:

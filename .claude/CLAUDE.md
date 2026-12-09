@@ -20,6 +20,8 @@
 - [x] Session end detection — `natural`, `enforced`, `logout`, `orphaned`
 - [x] KDE notification backend with Claude personality
 - [x] CLI for status, schedules, users, patterns, discovery, policy, maintenance
+- [x] `windows edit` — the schedule as text in `$EDITOR`, one window per line,
+      replacing the curses grid editor removed with the grid
 - [x] Automatic DB retention (30 days events, 90 days sessions, forever summaries)
 - [x] Packaged for Arch: AUR and the `[aaronsb]` repo, published by arch-repo
 
@@ -28,8 +30,6 @@
 - [ ] Web dashboard for parent monitoring
 - [ ] Login-time greeting notification
 - [ ] Decomposing `main.py`, still a ~2900-line monolith (ADR-002, proposed)
-- [ ] A curses editor for windows — the old grid editor was removed with
-      the grid it edited, and `windows set` takes a spec string instead
 
 ## The Vibe
 
@@ -85,8 +85,8 @@ Instead of boring parental control software, we're building something with perso
 pacman -S playtimed        # or: yay -S playtimed
 
 # Configure
-playtimed user add anders
-playtimed windows preset anders school
+playtimed user add anders                  # starts on the school preset
+playtimed windows edit anders
 
 # Start
 systemctl enable --now playtimed
@@ -104,7 +104,7 @@ playtimed status
 
 # Admin commands
 playtimed user list
-playtimed user add anders --gaming-limit 120 --weekday-start 16:00 --weekday-end 21:00
+playtimed user add anders --windows 'mon-fri 16-21 open:120; sat-sun 9-22 open:360'
 playtimed patterns list
 playtimed patterns add "factorio" "Factorio" gaming --cpu-threshold 10
 playtimed maintenance --events-days 14
@@ -112,6 +112,7 @@ playtimed maintenance --events-days 14
 # Schedules are windows: '<days> <start>-<end> <mode>[:budget][/all]',
 # semicolon-separated. Hours are 24-hour and the end is exclusive.
 playtimed windows show anders
+playtimed windows edit anders                # the same spec, one window per line
 playtimed windows set anders 'mon-fri 0-15 restricted; mon-fri 15-18 open:60; \
                               mon-fri 18-22 open; mon-fri 22-24 restricted'
 

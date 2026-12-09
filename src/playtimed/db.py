@@ -1534,6 +1534,13 @@ class ActivityDB:
                 f"ORDER BY allowance, name", params).fetchall()
             return [dict(row) for row in rows]
 
+    def list_users(self) -> list[tuple[str, bool]]:
+        """Every configured user and whether monitoring is enabled for them."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT user, enabled FROM user_limits ORDER BY user").fetchall()
+            return [(row['user'], bool(row['enabled'])) for row in rows]
+
     def get_all_monitored_users(self) -> list[str]:
         """Get list of all monitored users."""
         with get_connection(self.db_path) as conn:

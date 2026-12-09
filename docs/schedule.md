@@ -1,156 +1,132 @@
-# Schedule Management
+# Schedules
 
-Per-hour, per-day control over when gaming is allowed. The schedule is a 168-slot grid (7 days x 24 hours) where each slot is either allowed or blocked.
+A user's schedule is a set of **windows**. Each window covers a range of hours on a set of days and carries a mode: `open` or `restricted`. An open window may carry a budget, the minutes of gaming allowed inside that window each day. A restricted window may grant allowances, a few minutes per clock hour for named apps such as Discord.
 
-## View Schedules
+The windows tile the week. Every hour of every day falls in exactly one window, and an hour you leave out becomes restricted.
 
-Show all users' schedules (or a specific user):
+## What each mode enforces
 
-```
-$ playtimed schedule
-━━━ anders ━━━
-  Gaming limit: 120 min/day
+| Window | What runs |
+|---|---|
+| `restricted` | No games: one already running when the window starts gets a warning and closes after the grace period. An app playtimed doesn't know that uses noticeable CPU (25% by default) gets the same treatment, while a light one keeps running. Browsers reach only allowed sites. Patterns carrying a granted allowance run for that many minutes per hour |
+| `open` | Anything. Gaming time counts against the budget if the window has one |
+| `open:120` | Anything, with 120 minutes of gaming inside this window each day. Games close when it runs out |
+| `open:120/all` | Anything, with 120 minutes of all tracked activity inside this window each day |
 
-       00  01  02  03  04  05  06  07  08  09  10  11  12  13  14  15  16  17  18  19  20  21  22  23
-       ┌───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┐
-  Mon  │░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│▓▓▓│▓▓▓│▓▓▓│▓▓▓│▓▓▓│▓▓▓│░░░│░░░│
-       ├───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┼───┤
-  ...
-  Fri  │░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│░░░│▓▓▓│▓▓▓│▓▓▓│▓▓▓│▓▓▓│▓▓▓│░░░│░░░│
-       ╞═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╪═══╡
-  Sat  ║░░░║░░░║░░░║░░░║░░░║░░░║░░░║░░░║░░░║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║░░░║
-       ╠═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╬═══╣
-  Sun  ║░░░║░░░║░░░║░░░║░░░║░░░║░░░║░░░║░░░║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║▓▓▓║░░░║
-       ╚═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╩═══╝
+The budget belongs to its window. A 60-minute afternoon window and an uncapped evening window are independent: what is left of the afternoon does not follow into the evening.
 
-  ▓▓▓ allowed  ░░░ blocked
-```
-
-- `▓▓▓` = gaming allowed (green in terminal)
-- `░░░` = gaming blocked
-- Single-line borders for weekdays, double-line for weekends
+## View
 
 ```
-playtimed schedule              # all users
-playtimed schedule anders       # specific user
+$ playtimed windows show anders
+🗓  Windows for anders
+  mon, tue, wed, thu, fri
+    12am-4pm     restricted, discord 5 min/hr
+    4pm-8pm      open, 120 min gaming
+    8pm-10pm     open, uncapped  ← now
+    10pm-12am    restricted, discord 5 min/hr
+  sat, sun
+    12am-1pm     restricted
+    1pm-11pm     open, 360 min gaming
+    11pm-12am    restricted
+
+  spec: sat-sun 0-13 restricted; sat-sun 13-23 open:360; ...
 ```
 
-## Set Schedule (CLI)
+`playtimed windows` and `playtimed schedule` on their own show everyone. `playtimed status` shows the current window and what is left of its budget.
 
-Batch-edit slots with range syntax:
+## The spec
+
+Every command that sets windows takes the same text, one clause per window:
 
 ```
-playtimed schedule set <user> <spec>[,<spec>...]
+<days> <start>-<end> <mode>[:<budget>][/all] [<name>=<minutes>...]
 ```
 
-Spec format: `<days> <hours> <+|->` where `..` creates ranges.
+| Part | Values |
+|---|---|
+| days | `mon-fri`, `sat,sun`, `wed`, `mon,wed-fri`, `all` |
+| hours | 24-hour clock, 0 to 24, end exclusive: `22-24` runs to midnight |
+| mode | `open` or `restricted` |
+| budget | minutes, on an open window only |
+| `/all` | the budget counts all tracked activity, not only gaming |
+| `name=N` | on a restricted window, an allowance of N minutes per clock hour (1 to 60) |
+
+Separate clauses with `;` on the command line, or put one per line in the editor. A spec whose windows overlap is refused, and nothing changes.
+
+## Edit in a text editor
 
 ```bash
-# Single slot
-playtimed schedule set anders mon 16 +
-
-# Weekday range
-playtimed schedule set anders mon..fri 16..21 +
-
-# Weekend range
-playtimed schedule set anders sat..sun 09..22 +
-
-# Combined (comma-separated)
-playtimed schedule set anders mon..fri 16..21 +,sat..sun 09..22 +
-
-# Clear everything
-playtimed schedule set anders mon..sun all -
+sudo playtimed windows edit anders
 ```
 
-Output confirms changes and shows the updated grid:
+This opens the windows one per line in `$VISUAL` or `$EDITOR`. Without either it opens nano, vim or vi, whichever is installed first. The top of the file repeats the syntax above as comments.
 
-```
-$ playtimed schedule set anders mon..fri 16..21 +,sat..sun 09..22 +
-Updated 58 slots.
+- Save and quit to apply. The daemon picks the change up on its next poll.
+- If the edit doesn't parse, the editor reopens with the reason at the top. Fix it, or quit without saving to give up.
+- Quit without saving, or delete every window, to cancel.
 
-       00  01  02  ...
-       ┌───┬───┬───┬─── ...
-  Mon  │░░░│░░░│░░░│ ...
-```
+`playtimed schedule edit` and `playtimed user edit` open the same editor.
 
-## Interactive Editor
-
-A curses-based TUI for painting schedules visually:
-
-```
-playtimed schedule edit anders
-```
-
-### Controls
-
-| Key | Action |
-|-----|--------|
-| Arrow keys | Navigate the grid |
-| Enter | Toggle current cell (allowed/blocked) |
-| Space | Cycle paint mode: off -> paint allow -> paint block |
-| q | Save and quit |
-| ESC | Cancel (discard changes) |
-
-### Paint Mode
-
-Space cycles through three modes shown in the status line:
-
-1. **Single toggle** (default) -- Enter toggles individual cells, arrows just move
-2. **PAINT ALLOW** -- arrow keys fill cells as allowed (▓) as you move
-3. **PAINT BLOCK** -- arrow keys fill cells as blocked (░) as you move
-
-This makes it fast to fill large regions by entering paint mode and sweeping with arrows.
-
-## Export / Import
-
-Round-trip schedules as JSON for backup, transfer between machines, or version control.
-
-### Export
+## Set from the command line
 
 ```bash
-playtimed schedule export            # all users
-playtimed schedule export anders     # specific user
+sudo playtimed windows set anders \
+  'mon-fri 0-16 restricted discord=5; mon-fri 16-20 open:120; mon-fri 20-22 open;
+   mon-fri 22-24 restricted discord=5; sat-sun 0-13 restricted; sat-sun 13-23 open:360'
+```
+
+The whole set is replaced in one step. The hours `sat-sun 23-24` are left out, so they become restricted.
+
+To change one day, split it out of its range. This opens Tuesday until midnight and leaves the other weekdays alone:
+
+```
+mon,wed-fri 22-24 restricted discord=5; tue 22-24 open
+```
+
+## Presets
+
+```bash
+sudo playtimed windows preset anders school
+```
+
+`school` restricts weekdays until 3pm, opens 3–6pm with 60 minutes of gaming, opens 6–10pm uncapped and restricts after 10pm. On weekends it opens 8am–6pm with 360 minutes, then 6–11pm uncapped. A new user starts on it unless `user add` is given `--windows` or `--preset`.
+
+## Allowances
+
+A restricted window can let named apps run for a few minutes each hour. The window grants the ration by name, and a pattern draws on it by carrying the same name. Patterns that share a name share the minutes.
+
+```bash
+sudo playtimed windows set anders 'mon-fri 0-16 restricted discord=5; ...'
+sudo playtimed patterns allowance 86 discord      # the Discord process
+sudo playtimed patterns allowance 13 discord      # discord.com
+```
+
+When the ration is spent, everything carrying it closes after the grace period. It comes back when the next clock hour starts.
+
+## Export and import
+
+```bash
+playtimed schedule export > windows.json          # all users
+playtimed schedule export anders > anders.json    # one user
+sudo playtimed schedule import windows.json
 ```
 
 ```json
 {
   "anders": {
-    "schedule": "000000000000000011111100...111111111111110",
-    "gaming_limit": 120,
-    "daily_total": 180
+    "windows": "sat-sun 0-13 restricted; sat-sun 13-23 open:360; ..."
   }
 }
 ```
 
-The `schedule` field is a 168-character string of `0` (blocked) and `1` (allowed), ordered as Monday hour 0-23, Tuesday hour 0-23, ..., Sunday hour 0-23. Index formula: `(day * 24) + hour` where day 0 = Monday.
+Import parses every entry before it stores any. If one entry fails, nothing is imported. A user named in the file is added if this machine has that login and doesn't monitor it yet. A name with no login here is refused, because a monitored user's restricted window makes the whole machine strict. A grid export from 0.5 or earlier has no `windows` key and is refused.
 
-`gaming_limit` and `daily_total` are included as metadata context but are not used on import.
+## Storage
 
-### Import
+Windows live in the `schedule_windows` table, one row per window. The 0.5 grid columns, `user_limits.schedule`, `daily_limits` and `daily_total`, are still in the database so a downgrade finds its configuration. Enforcement doesn't read them. `playtimed history` still colours each day against `daily_limits`. The commands that wrote them now refuse or point at their replacement.
 
-```bash
-playtimed schedule export > schedules.json
-# edit schedules.json...
-playtimed schedule import schedules.json
-```
+## References
 
-Validation checks before writing:
-- Valid JSON with username keys
-- Each entry has a `schedule` key
-- Schedule is exactly 168 characters of `0`/`1`
-- User exists in the database
-
-All checks must pass before any schedule is written.
-
-## Data Model
-
-The schedule is stored as a `schedule` TEXT column in the `user_limits` table. When the column is NULL (pre-migration), the schedule is auto-generated from the legacy `weekday_start`/`weekday_end`/`weekend_start`/`weekend_end` columns.
-
-The daemon reads the schedule in `_is_allowed_time()`:
-
-```python
-schedule = self.db.get_schedule(user)
-idx = (now.weekday() * 24) + now.hour
-if schedule[idx] == '1':
-    return True
-```
+- ADR-004: why schedules are windows, and why a budget belongs to its window.
+- ADR-005: allowances.

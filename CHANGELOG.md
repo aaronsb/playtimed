@@ -5,6 +5,29 @@ All notable changes to playtimed will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `playtimed windows edit <user>` opens the user's windows in `$VISUAL` or `$EDITOR`, falling back to nano, vim or vi, one window per line with the syntax as comments. An edit that does not parse reopens with the reason at the top; quitting without saving cancels. `schedule edit` and `user edit` open the same editor
+- `schedule import` applies a file `schedule export` wrote. Every entry is parsed before any is stored, a user the file names is added if this machine has the login, and a name with no login, an empty spec, or a grid export from 0.5 or earlier is refused
+- `user add --windows '<spec>'` and `--preset school` choose a new user's schedule. With neither, a new user starts on the school preset; an existing user keeps their windows
+
+### Changed
+- `user list` shows each user, whether monitoring is enabled, and the window governing them now, in place of the per-day limits enforcement no longer reads
+- `user add` refuses a name with no login on this machine, since any monitored user's restricted window makes the whole machine strict
+- `windows show <user>` and `schedule show|view <user>` show that user alone. The bare `windows <user>` and `schedule <user>` forms are gone: they collided with the subcommands and failed as an invalid choice
+- `user add` refuses `--gaming-limit`, `--daily-total`, and the `--weekday-*`/`--weekend-*` flags and names their replacement. They wrote grid columns that a later migration pass turned into windows only for a user who had none, so on an existing user they changed nothing
+- Help text, README and `docs/schedule.md` describe windows instead of the grid
+
+### Fixed
+- A game already running when a restricted window began kept running. Only new launches were checked against the window, so Minecraft started at 9:59pm played on past a 10pm boundary. The daemon now warns, waits the grace period, ends the session as `enforced` and closes the game
+- `windows show <user>` printed every user: a positional on the parent parser overwrote the subcommand's
+- An `$EDITOR` that is not installed, or unbalanced quotes in it, cancels `windows edit` with a message in place of a traceback
+- `windows show` marked the current hour in every day group the window appears in, so a weekday window split by a one-day change showed "← now" twice
+
+### Removed
+- The README screenshot of the curses grid editor, removed in 0.6.0
+
 ## [0.7.1] - 2026-10-12
 
 ### Fixed

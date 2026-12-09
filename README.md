@@ -7,11 +7,14 @@ Built for a dad who needs to help his son develop better computer habits - with 
 ## Quick Start
 
 ```bash
-# Install (creates isolated venv at /opt/playtimed)
-sudo ./scripts/install.sh
+# Install from the AUR (or the [aaronsb] repo)
+yay -S playtimed
 
-# Add a user to monitor
-sudo playtimed user add anders --gaming-limit 120 --daily-total 180
+# Add a user to monitor; they start on the school preset
+sudo playtimed user add anders
+
+# Adjust their schedule in a text editor
+sudo playtimed windows edit anders
 
 # Start the daemon
 sudo systemctl enable --now playtimed
@@ -20,11 +23,18 @@ sudo systemctl enable --now playtimed
 playtimed status
 ```
 
-## Schedule Editor
+## Schedules
 
-Interactive curses TUI for per-hour, per-day schedule control with paint mode and per-day gaming limits.
+A schedule is a set of windows that tile the week. Each window is `open` or `restricted`, and an open window can carry its own budget of gaming minutes:
 
-![Schedule Editor](docs/media/2026-02-08_18-06.png)
+```
+mon-fri 0-16  restricted discord=5
+mon-fri 16-20 open:120
+mon-fri 20-22 open
+mon-fri 22-24 restricted discord=5
+```
+
+`playtimed windows edit` opens this in your editor. [docs/schedule.md](docs/schedule.md) covers the syntax, presets, allowances, and export and import.
 
 ## Notifications
 
@@ -33,8 +43,8 @@ Interactive curses TUI for per-hour, per-day schedule control with paint mode an
 ## Features
 
 - **Process monitoring** with CPU-based activity detection (idle launchers don't count)
-- **Per-hour schedule grid** - 7x24 allowed/blocked hours with interactive curses editor
-- **Per-day gaming limits** - different minute budgets for each day of the week
+- **Window schedules** - hours of the week split into open and restricted windows, each open window with an optional budget of its own
+- **Allowances** - a restricted window can grant a few minutes per hour to named apps and sites, such as Discord
 - **Browser domain tracking** - monitors Chrome and Firefox via window titles and session files
 - **Browser policy generation** - writes Chrome and Firefox managed policy from the domains in the database, so a disallowed site is blocked at navigation time
 - **SQLite storage** for patterns, limits, and metrics
@@ -47,22 +57,24 @@ Interactive curses TUI for per-hour, per-day schedule control with paint mode an
 
 1. Daemon polls for gaming processes (Minecraft, Steam games, Proton)
 2. Only counts time when CPU usage exceeds threshold (actually playing, not idle)
-3. Sends friendly warnings at 30/10/5/1 minutes remaining
-4. Terminates games when time expires
-5. Blocks relaunch attempts
+3. Sends friendly warnings at 30, 15 and 5 minutes left in a window's budget
+4. Closes games when the budget runs out or a restricted window starts
+5. Closes relaunch attempts
 
 ## CLI Reference
 
 ```bash
 playtimed status [user]                          # Check remaining time
-playtimed schedule [user]                        # View schedule grid
-playtimed schedule set <user> <spec>             # Batch edit schedule
-playtimed schedule edit <user>                   # Interactive curses editor
+playtimed windows show [user]                    # View windows
+playtimed windows edit <user>                    # Edit windows in $EDITOR
+playtimed windows set <user> '<spec>'            # Replace windows from a spec
+playtimed windows preset <user> school           # Apply a preset
 playtimed schedule export [user]                 # JSON export
 playtimed schedule import <file>                 # JSON import
 playtimed audit [user]                           # Termination history
-playtimed user add <name> --gaming-limit N       # Add monitored user
-playtimed user edit <name>                       # Edit user limits
+playtimed user add <name> [--windows '<spec>']   # Add monitored user
+playtimed user list                              # Users and their current window
+playtimed patterns allowance <id> <name>         # Attach a pattern to an allowance
 playtimed patterns list                          # Show detection patterns
 playtimed patterns add <regex> <name> <category> # Add pattern
 playtimed discover list                          # Show discovered processes
